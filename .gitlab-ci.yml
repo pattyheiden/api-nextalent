@@ -1,0 +1,115 @@
+workflow:
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_COMMIT_BRANCH'
+
+default:
+  image: maven:3.9-eclipse-temurin-21
+
+stages:
+  - validate
+  - build
+  - package_push
+  - deploy_dev
+
+variables:
+  MAVEN_OPTS: "-Dmaven.repo.local=$CI_PROJECT_DIR/.m2/repository"
+  ECR_REPO_NAME: "nextalent-backend-java"
+  ECS_CLUSTER: "nextalent-dev-cluster"
+  ECS_SERVICE: "nextalent-dev-java"
+  HEALTH_URL: "https://dev-java-nextalent.devopsenac.com/health"
+
+cache:
+  paths:
+    - .m2/repository/
+
+validate:
+  stage: validate
+  script:
+    - test -s README.md
+    - test -f pom.xml
+    - java -version
+    - mvn -version
+
+build:
+  stage: build
+  script:
+    - mvn -B clean package -DskipTests
+  artifacts:
+    paths:
+      - target/*.jar
+    expire_in: 1 day
+
+package_push:
+  stage: package_push
+  image: docker:27.3.1
+  services:
+    - docker:27.3.1-dind
+  variables:
+    DOCKER_TLS_CERTDIR: "/certs"
+  needs:
+    - build
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main"'
+  script:
+    - |
+      set -euo pipefail
+      apk add --no-cache --upgrade expat aws-cli
+      ECR_REGISTRY="${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_DEFAULT_REGION}.amazonaws.com"
+      IMAGE_TAG="v-${CI_COMMIT_SHORT_SHA}"
+      IMAGE_URI="${ECR_REGISTRY}/${ECR_REPO_NAME}:${IMAGE_TAG}"
+      aws ecr get-login-password --region "${AWS_DEFAULT_REGION}" | docker login --username AWS --password-stdin "${ECR_REGISTRY}"
+      if aws ecr describe-images --region "${AWS_DEFAULT_REGION}" --repository-name "${ECR_REPO_NAME}" --image-ids "imageTag=${IMAGE_TAG}" >/dev/null 2>&1; then
+        echo "Imagem ${IMAGE_URI} já existe no ECR (tag imutável); pulando build/push."
+      else
+        docker build --platform linux/amd64 -t "${IMAGE_URI}" .
+        docker push "${IMAGE_URI}"
+      fi
+
+deploy_dev:
+  stage: deploy_dev
+  image: alpine:3.20
+  needs:
+    - package_push
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main"'
+  script:
+    - |
+      set -euo pipefail
+      apk add --no-cache --upgrade expat aws-cli jq curl
+      ECR_REGISTRY="${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_DEFAULT_REGION}.amazonaws.com"
+      IMAGE_TAG="v-${CI_COMMIT_SHORT_SHA}"
+      IMAGE_URI="${ECR_REGISTRY}/${ECR_REPO_NAME}:${IMAGE_TAG}"
+      aws ecs describe-task-definition \
+        --region "${AWS_DEFAULT_REGION}" \
+        --task-definition "${ECS_SERVICE}" \
+        --query 'taskDefinition' \
+        --output json \
+        | jq --arg IMAGE "${IMAGE_URI}" --arg VER "${IMAGE_TAG}" '
+            del(.taskDefinitionArn, .revision, .status, .requiresAttributes, .compatibilities, .registeredAt, .registeredBy, .deregisteredAt)
+            | .containerDefinitions[0].image = $IMAGE
+            | .containerDefinitions[0].environment = (
+                (.containerDefinitions[0].environment // [])
+                | map(if .name == "APP_VERSION" then .value = $VER else . end)
+              )
+          ' > /tmp/td.json
+      NEW_TD_ARN="$(aws ecs register-task-definition \
+        --region "${AWS_DEFAULT_REGION}" \
+        --cli-input-json file:///tmp/td.json \
+        --query 'taskDefinition.taskDefinitionArn' \
+        --output text)"
+      echo "Registrada Task Definition: ${NEW_TD_ARN}"
+      aws ecs update-service \
+        --region "${AWS_DEFAULT_REGION}" \
+        --cluster "${ECS_CLUSTER}" \
+        --service "${ECS_SERVICE}" \
+        --task-definition "${NEW_TD_ARN}" \
+        --desired-count 1 \
+        --force-new-deployment >/dev/null
+      echo "Aguardando estabilização do serviço ${ECS_SERVICE}..."
+      aws ecs wait services-stable \
+        --region "${AWS_DEFAULT_REGION}" \
+        --cluster "${ECS_CLUSTER}" \
+        --services "${ECS_SERVICE}"
+      curl -fsS "${HEALTH_URL}"
+      echo ""
